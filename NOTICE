@@ -1,0 +1,42 @@
+SteadyGateway Relay Check (steadygateway-relay-check)
+Copyright 2026 SteadyGateway Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This package is an independent Python 3.8+ standard-library implementation with
+zero bundled third-party runtime dependencies (`dependencies = []`) and contains
+no AGPL or SteadyGateway server/gateway source code.
+
+Acknowledgments and Conceptual Provenance
+-----------------------------------------
+The diagnostic methodology, probe concepts, and coding-agent skill workflow in
+this project were informed by prior open-source community work. No source code
+from the repositories below is vendored or copied into this repository; their
+verified licenses and copyright notices are recorded here for accurate
+provenance:
+
+- CoreCodeAI/relay-bench (MIT License)
+  Repository: https://github.com/CoreCodeAI/relay-bench
+  Copyright (c) 2026 CoreCodeAI
+  Area of inspiration: zero-dependency Python standard-library relay checks
+  (long-context truncation, cache billing, and token accounting probes).
+
+- wxmb01/Claude-Detection (MIT License)
+  Repository: https://github.com/wxmb01/Claude-Detection
+  Copyright (c) 2026 Claude-Detection contributors
+  Area of inspiration: local coding-agent Harness Skill workflow and loopback
+  mock-relay testing concepts.
+
+- xqy2006/ModelTrace (MIT License)
+  Repository: https://github.com/xqy2006/ModelTrace
+  Copyright (c) 2026 xqy2006
+  Area of inspiration: conceptual inspiration for single-token behavioral
+  choice observation in D4 (informational-only; D4's fixed 8-integer reference
+  distribution is defined by RelayCheck).
+
+Trademarks & Non-Affiliation
+----------------------------
+OpenAI, ChatGPT, Codex, Anthropic, and Claude are trademarks of their
+respective owners. SteadyGateway Relay Check is an independent open-source
+diagnostic tool (https://steadygateway.com) and is not affiliated with or
+endorsed by OpenAI or Anthropic.

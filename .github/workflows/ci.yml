@@ -1,0 +1,174 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+      - 'fix/**'
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-python-38:
+    name: Offline tests & CLI e2e (Python 3.8 oldest supported)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.8
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.8'
+
+      - name: Run offline unittest suite
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -t . -v
+
+      - name: Install package and verify CLI help & fake_relay e2e
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/python -m pip install --upgrade pip
+          .ci-venv/bin/python -m pip install .
+          .ci-venv/bin/sg-relay-check --version
+          .ci-venv/bin/steadygateway-relay-check --version
+          .ci-venv/bin/sg-relay-check --help
+          .ci-venv/bin/sg-relay-check quick --help
+          .ci-venv/bin/sg-relay-check check --help
+          .ci-venv/bin/python -c '
+          import json, os, subprocess, tempfile
+          from pathlib import Path
+          from relay_check.fake_relay import FakeRelayServer
+
+          cli = str(Path(".ci-venv/bin/sg-relay-check").resolve())
+          with FakeRelayServer(mode="official_clean", truncation_threshold=1500) as relay, tempfile.TemporaryDirectory() as tmp:
+              env = dict(os.environ)
+              env["CI_FAKE_RELAY_TOKEN"] = "ci-loopback-fixture-placeholder-value"
+              for mode, proto, model in (
+                  ("quick", "anthropic", "claude-sonnet-4-5"),
+                  ("check", "openai-responses", "gpt-5.4"),
+              ):
+                  out_dir = Path(tmp) / mode
+                  subprocess.run(
+                      [
+                          cli, mode,
+                          "--base-url", relay.base_url,
+                          "--api-key-env", "CI_FAKE_RELAY_TOKEN",
+                          "--protocol", proto,
+                          "--model", model,
+                          "--threshold", "1500",
+                          "--budget-usd", "5.0",
+                          "--out", str(out_dir),
+                          "-y",
+                      ],
+                      env=env,
+                      capture_output=True,
+                      text=True,
+                      check=True,
+                  )
+                  raw = json.loads((out_dir / "raw.json").read_text(encoding="utf-8"))
+                  verdict = raw["verdict"]
+                  assert verdict == "No Anomaly Observed", raw
+                  assert (out_dir / "verdict.md").is_file()
+                  print(f"CLI e2e OK: mode={mode} protocol={proto} verdict={verdict}")
+          '
+          rm -rf .ci-venv
+
+  test:
+    name: Offline tests & CLI e2e (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12', '3.13']
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run offline unittest suite
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -t . -v
+
+      - name: Install package and verify CLI help & fake_relay e2e
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/python -m pip install --upgrade pip
+          .ci-venv/bin/python -m pip install .
+          .ci-venv/bin/sg-relay-check --version
+          .ci-venv/bin/steadygateway-relay-check --version
+          .ci-venv/bin/sg-relay-check --help
+          .ci-venv/bin/sg-relay-check quick --help
+          .ci-venv/bin/sg-relay-check check --help
+          .ci-venv/bin/python -c '
+          import json, os, subprocess, tempfile
+          from pathlib import Path
+          from relay_check.fake_relay import FakeRelayServer
+
+          cli = str(Path(".ci-venv/bin/sg-relay-check").resolve())
+          with FakeRelayServer(mode="official_clean", truncation_threshold=1500) as relay, tempfile.TemporaryDirectory() as tmp:
+              env = dict(os.environ)
+              env["CI_FAKE_RELAY_TOKEN"] = "ci-loopback-fixture-placeholder-value"
+              for mode, proto, model in (
+                  ("quick", "anthropic", "claude-sonnet-4-5"),
+                  ("check", "openai-responses", "gpt-5.4"),
+              ):
+                  out_dir = Path(tmp) / mode
+                  subprocess.run(
+                      [
+                          cli, mode,
+                          "--base-url", relay.base_url,
+                          "--api-key-env", "CI_FAKE_RELAY_TOKEN",
+                          "--protocol", proto,
+                          "--model", model,
+                          "--threshold", "1500",
+                          "--budget-usd", "5.0",
+                          "--out", str(out_dir),
+                          "-y",
+                      ],
+                      env=env,
+                      capture_output=True,
+                      text=True,
+                      check=True,
+                  )
+                  raw = json.loads((out_dir / "raw.json").read_text(encoding="utf-8"))
+                  verdict = raw["verdict"]
+                  assert verdict == "No Anomaly Observed", raw
+                  assert (out_dir / "verdict.md").is_file()
+                  print(f"CLI e2e OK: mode={mode} protocol={proto} verdict={verdict}")
+          '
+          rm -rf .ci-venv
+
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks v8.30.1 (verified SHA-256)
+        run: |
+          curl -fsSL -o /tmp/gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          chmod +x /tmp/gitleaks
+          /tmp/gitleaks version
+
+      - name: Scan all git refs/history and working tree
+        run: |
+          /tmp/gitleaks git --log-opts="--all" --redact --verbose --exit-code 1 .
+          /tmp/gitleaks dir --redact --verbose --exit-code 1 .

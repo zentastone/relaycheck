@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "steadygateway-relay-check"
+version = "0.1.0"
+description = "Open-source protocol-level diagnostic CLI for LLM API relays by SteadyGateway (zero external dependencies, zero default upload)."
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "Apache-2.0" }
+authors = [
+  { name = "SteadyGateway" }
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.8",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://steadygateway.com"
+Repository = "https://github.com/zentastone/relaycheck"
+Issues = "https://github.com/zentastone/relaycheck/issues"
+
+[project.scripts]
+steadygateway-relay-check = "relay_check.cli:main"
+sg-relay-check = "relay_check.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["relay_check*"]
