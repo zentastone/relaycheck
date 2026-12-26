@@ -23,6 +23,7 @@ from relay_check.budget import BudgetTracker
 from relay_check.cli import main as cli_main
 from relay_check.fake_relay import FakeRelayServer
 from relay_check.probes import (
+    INPUT_EXCESS_TOLERANCE,
     _NATURAL_PARAGRAPHS,
     _NATURAL_SENTENCES,
     _O200K_CACHE_KEY,
@@ -30,9 +31,10 @@ from relay_check.probes import (
     _has_local_tiktoken_o200k_cache,
     _parse_discontinuity_yes,
     count_gpt_prompt_tokens,
+    probe_d7_cache_accounting,
 )
 from relay_check.redact import SecretRedactor
-from relay_check.transport import RelayTransport, _extract_protocol_fields
+from relay_check.transport import NormalizedResponse, RelayTransport, _extract_protocol_fields
 from relay_check.verdict import (
     SELF_PROVING_DISCLAIMER_ZH,
     ProbeFinding,
@@ -1342,3 +1344,226 @@ class RelayCheckSelfProvingMVPTests(TestCase):
             probes2 = _probe_map(raw2)
             self.assertEqual(probes2["D1"]["status"], ProbeStatus.SUSPICIOUS)
             self.assertEqual(raw2["verdict"], VerdictLevel.SUSPICIOUS)
+
+    def test_anthropic_input_tokens_include_cache_and_clamp_negatives_without_budget_double_charge(self) -> None:
+        """Anthropic total input = uncached + cache_creation + cache_read; OpenAI unchanged; negative fields clamped; budget not double-charged."""
+        write_fields = _extract_protocol_fields(
+            "anthropic",
+            {
+                "id": "msg_w1",
+                "content": [{"type": "text", "text": "READY"}],
+                "usage": {
+                    "input_tokens": 3,
+                    "output_tokens": 5,
+                    "cache_creation_input_tokens": 26507,
+                    "cache_read_input_tokens": 0,
+                },
+            },
+        )
+        self.assertEqual(write_fields["uncached_input_tokens"], 3)
+        self.assertEqual(write_fields["input_tokens"], 26510)
+        self.assertEqual(write_fields["cache_creation_input_tokens"], 26507)
+        self.assertEqual(write_fields["cache_read_input_tokens"], 0)
+
+        read_fields = _extract_protocol_fields(
+            "anthropic",
+            {
+                "id": "msg_r1",
+                "content": [{"type": "text", "text": "READY"}],
+                "usage": {
+                    "input_tokens": 3,
+                    "output_tokens": 5,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 26507,
+                },
+            },
+        )
+        self.assertEqual(read_fields["uncached_input_tokens"], 3)
+        self.assertEqual(read_fields["input_tokens"], 26510)
+        self.assertEqual(read_fields["cache_read_input_tokens"], 26507)
+
+        neg_fields = _extract_protocol_fields(
+            "anthropic",
+            {
+                "id": "msg_neg",
+                "content": [{"type": "text", "text": "READY"}],
+                "usage": {
+                    "input_tokens": 15,
+                    "output_tokens": -2,
+                    "cache_creation_input_tokens": -100,
+                    "cache_read_input_tokens": -50,
+                },
+            },
+        )
+        self.assertEqual(neg_fields["uncached_input_tokens"], 15)
+        self.assertEqual(neg_fields["input_tokens"], 15)
+        self.assertEqual(neg_fields["output_tokens"], 0)
+        self.assertEqual(neg_fields["cache_creation_input_tokens"], 0)
+        self.assertEqual(neg_fields["cache_read_input_tokens"], 0)
+
+        chat_fields = _extract_protocol_fields(
+            "openai-chat",
+            {
+                "id": "chatcmpl_c1",
+                "choices": [{"message": {"content": "READY"}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 5,
+                    "prompt_tokens_details": {"cached_tokens": 80},
+                },
+            },
+        )
+        self.assertEqual(chat_fields["input_tokens"], 100)
+        self.assertEqual(chat_fields["uncached_input_tokens"], 20)
+        self.assertEqual(chat_fields["cache_read_input_tokens"], 80)
+
+        resp_fields = _extract_protocol_fields(
+            "openai-responses",
+            {
+                "id": "resp_c1",
+                "status": "completed",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "READY"}]}],
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 5,
+                    "input_tokens_details": {"cached_tokens": 80},
+                },
+            },
+        )
+        self.assertEqual(resp_fields["input_tokens"], 100)
+        self.assertEqual(resp_fields["uncached_input_tokens"], 20)
+        self.assertEqual(resp_fields["cache_read_input_tokens"], 80)
+
+        # Verify RelayTransport does not double-charge Anthropic cached tokens in BudgetTracker.
+        with FakeRelayServer(mode="forced_cache_write_then_read") as relay:
+            budget = BudgetTracker(budget_usd=5.0, model="claude-sonnet-4-5", protocol="anthropic")
+            transport = RelayTransport(
+                base_url=relay.base_url,
+                api_key="sk-ant-test-key",
+                protocol="anthropic",
+                model="claude-sonnet-4-5",
+                budget=budget,
+                redactor=SecretRedactor(["sk-ant-test-key"]),
+            )
+            r1 = transport.send_probe("test.1", "Reply READY.", max_tokens=16)
+            r2 = transport.send_probe("test.2", "Reply READY.", max_tokens=16)
+            self.assertEqual(r1.cache_creation_input_tokens, 26507)
+            self.assertEqual(r2.cache_read_input_tokens, 26507)
+            self.assertEqual(r1.input_tokens, r1.uncached_input_tokens + 26507)
+            self.assertEqual(r2.input_tokens, r2.uncached_input_tokens + 26507)
+            # Budget ledger input_tokens must reflect uncached/floor input, NOT 26507+uncached.
+            self.assertLess(budget.entries[0].input_tokens, 100)
+            self.assertEqual(budget.entries[0].cache_write_tokens, 26507)
+            self.assertLess(budget.entries[1].input_tokens, 100)
+            self.assertEqual(budget.entries[1].cache_read_tokens, 26507)
+
+    def test_anthropic_d1_and_d7_catch_hidden_cached_prefix_injection_loopback(self) -> None:
+        """Loopback E2E: 26,507 write->read and pure 26,507 cache-read injections are caught by both D1 and D7."""
+        for mode in ("forced_cache_write_then_read", "forced_cache_read"):
+            with self.subTest(mode=mode), FakeRelayServer(mode=mode) as relay, tempfile.TemporaryDirectory() as tmp:
+                code, _, stderr, raw, _ = _run_cli(
+                    mode="quick",
+                    base_url=relay.base_url,
+                    out_dir=Path(tmp),
+                    protocol="anthropic",
+                    model="claude-sonnet-4-5",
+                )
+                self.assertEqual(code, 0, msg=stderr)
+                probes = _probe_map(raw)
+                self.assertEqual(probes["D1"]["status"], ProbeStatus.SUSPICIOUS)
+                d1_ev = probes["D1"]["evidence"]
+                assert isinstance(d1_ev, dict)
+                self.assertGreater(d1_ev["minimal_reported_input_tokens"], 26500)
+                if mode == "forced_cache_write_then_read":
+                    self.assertEqual(d1_ev["minimal_cache_creation_input_tokens"], 26507)
+                    self.assertEqual(d1_ev["delta_cache_read_input_tokens"], 26507)
+                else:
+                    self.assertEqual(d1_ev["minimal_cache_read_input_tokens"], 26507)
+                    self.assertEqual(d1_ev["delta_cache_read_input_tokens"], 26507)
+
+                self.assertEqual(probes["D7"]["status"], ProbeStatus.CONFIRMED_ANOMALY)
+                d7_ev = probes["D7"]["evidence"]
+                assert isinstance(d7_ev, dict)
+                self.assertEqual(d7_ev["e_item_cache_read_tokens"], [26507, 26507])
+                self.assertEqual(d7_ev["e_item_cache_read_threshold"], INPUT_EXCESS_TOLERANCE)
+                self.assertEqual(raw["verdict"], VerdictLevel.CONFIRMED_ANOMALY)
+
+    def test_anthropic_d7_cache_read_threshold_and_write_combinations(self) -> None:
+        """Anthropic D7 cache reads <= 50 pass (recorded in evidence); > 50 alert; write rules (> 0) unchanged."""
+
+        class _StubTransport:
+            def __init__(self, protocol: str, pairs: List[Tuple[int, int]]) -> None:
+                self.protocol = protocol
+                self.model = "claude-sonnet-4-5" if protocol == "anthropic" else "gpt-5.4"
+                self._pairs = list(pairs)
+
+            def send_probe(self, probe_id: str, prompt: str, **kwargs) -> NormalizedResponse:
+                w, r = self._pairs.pop(0)
+                return NormalizedResponse(
+                    status_code=200,
+                    raw_body={},
+                    headers={},
+                    text="ACK",
+                    message_id="msg_stub",
+                    input_tokens=15 + w + r if self.protocol == "anthropic" else 15,
+                    output_tokens=2,
+                    cache_creation_input_tokens=w,
+                    cache_read_input_tokens=r,
+                    reasoning_tokens=0,
+                    thinking_signature=None,
+                    encrypted_reasoning=None,
+                    cost_usd=0.0,
+                    latency_ms=1.0,
+                    uncached_input_tokens=15,
+                )
+
+        cases = (
+            ("small_read_15_passes", [(0, 15), (0, 15)], ProbeStatus.NO_ANOMALY_OBSERVED),
+            ("boundary_read_50_passes", [(0, 50), (0, 50)], ProbeStatus.NO_ANOMALY_OBSERVED),
+            ("single_read_51_suspicious", [(0, 51), (0, 0)], ProbeStatus.SUSPICIOUS),
+            ("double_read_51_confirmed", [(0, 51), (0, 51)], ProbeStatus.CONFIRMED_ANOMALY),
+            ("single_read_26507_with_small_read_15_suspicious", [(0, 26507), (0, 15)], ProbeStatus.SUSPICIOUS),
+            ("double_read_26507_confirmed", [(0, 26507), (0, 26507)], ProbeStatus.CONFIRMED_ANOMALY),
+            ("write_plus_small_read_15_suspicious_only", [(128, 0), (0, 15)], ProbeStatus.SUSPICIOUS),
+            ("write_plus_boundary_read_50_suspicious_only", [(128, 0), (0, 50)], ProbeStatus.SUSPICIOUS),
+            ("write_plus_read_51_confirmed", [(26507, 0), (0, 51)], ProbeStatus.CONFIRMED_ANOMALY),
+            ("write_plus_read_26507_confirmed", [(26507, 0), (0, 26507)], ProbeStatus.CONFIRMED_ANOMALY),
+        )
+        for name, pairs, expected_status in cases:
+            with self.subTest(case=name):
+                finding = probe_d7_cache_accounting(
+                    _StubTransport("anthropic", pairs),  # type: ignore[arg-type]
+                    full_check=False,
+                )
+                self.assertEqual(finding.status, expected_status)
+                self.assertEqual(finding.evidence["e_item_cache_creation_tokens"], [p[0] for p in pairs])
+                self.assertEqual(finding.evidence["e_item_cache_read_tokens"], [p[1] for p in pairs])
+                self.assertEqual(finding.evidence["e_item_cache_read_threshold"], INPUT_EXCESS_TOLERANCE)
+
+        # OpenAI protocols must NEVER alert on automatic cache reads in D7 even above 50 tokens.
+        for proto in ("openai-chat", "openai-responses"):
+            with self.subTest(openai_proto=proto):
+                finding = probe_d7_cache_accounting(
+                    _StubTransport(proto, [(0, 26507), (0, 26507)]),  # type: ignore[arg-type]
+                    full_check=False,
+                )
+                self.assertEqual(finding.status, ProbeStatus.NO_ANOMALY_OBSERVED)
+                self.assertEqual(finding.evidence["e_item_cache_read_tokens"], [26507, 26507])
+
+    def test_openai_auto_cache_read_loopback_no_false_positive(self) -> None:
+        """Loopback E2E: OpenAI automatic cached_tokens does not double-count D1 or trigger D7."""
+        with FakeRelayServer(mode="openai_auto_cache_read") as relay:
+            for protocol in ("openai-chat", "openai-responses"):
+                with self.subTest(protocol=protocol), tempfile.TemporaryDirectory() as tmp:
+                    code, _, stderr, raw, _ = _run_cli(
+                        mode="quick",
+                        base_url=relay.base_url,
+                        out_dir=Path(tmp),
+                        protocol=protocol,
+                        model="gpt-5.4",
+                    )
+                    self.assertEqual(code, 0, msg=stderr)
+                    probes = _probe_map(raw)
+                    self.assertEqual(probes["D1"]["status"], ProbeStatus.NO_ANOMALY_OBSERVED)
+                    self.assertEqual(probes["D7"]["status"], ProbeStatus.NO_ANOMALY_OBSERVED)
+                    self.assertEqual(raw["verdict"], VerdictLevel.NO_ANOMALY_OBSERVED)
