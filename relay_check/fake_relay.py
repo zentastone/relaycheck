@@ -22,6 +22,9 @@ VALID_MODES = (
     "non_gpt_template_overhead",
     "d1_delta_asymmetric_inflation",
     "forced_cache_write",
+    "forced_cache_write_then_read",
+    "forced_cache_read",
+    "openai_auto_cache_read",
     "long_context_truncation",
     "codex_reverse_error",
     "gpt_fingerprint_drift",
@@ -489,9 +492,21 @@ class FakeRelayServer:
                     if simulate_thinking_exhaustion
                     else max(1, estimate_text_tokens(reply_text) - 6)
                 )
-                cache_write_tokens = (
-                    1536 if (outer.mode == "forced_cache_write" and not has_cc) else 0
-                )
+                cache_write_tokens = 0
+                cache_read_tokens = 0
+                if outer.mode == "forced_cache_write" and not has_cc:
+                    cache_write_tokens = 1536
+                elif outer.mode == "forced_cache_write_then_read" and not has_cc:
+                    # Simulate a relay that injects ~26,507 cached system-prompt tokens:
+                    # first uncached request writes the prefix, subsequent calls read it.
+                    if seq_num == 1:
+                        cache_write_tokens = 26507
+                    else:
+                        cache_read_tokens = 26507
+                elif outer.mode == "forced_cache_read" and not has_cc:
+                    cache_read_tokens = 26507
+                elif outer.mode == "openai_auto_cache_read":
+                    cache_read_tokens = 128
 
                 if self.path.endswith("/messages"):
                     content_blocks = (
@@ -510,7 +525,7 @@ class FakeRelayServer:
                             "input_tokens": input_tokens,
                             "output_tokens": out_tokens,
                             "cache_creation_input_tokens": cache_write_tokens,
-                            "cache_read_input_tokens": 0,
+                            "cache_read_input_tokens": cache_read_tokens,
                         },
                     }
                     self._send_json(200, resp_payload)
@@ -523,6 +538,11 @@ class FakeRelayServer:
                     }
                     if simulate_thinking_exhaustion:
                         msg_obj["reasoning_content"] = "Internal reasoning trace..."
+                    reported_cached = (
+                        min(cache_read_tokens, input_tokens)
+                        if outer.mode == "openai_auto_cache_read"
+                        else 0
+                    )
                     resp_payload = {
                         "id": f"chatcmpl-clean{seq_num:06d}",
                         "object": "chat.completion",
@@ -539,7 +559,7 @@ class FakeRelayServer:
                             "completion_tokens": out_tokens,
                             "total_tokens": input_tokens + out_tokens,
                             "cache_creation_input_tokens": cache_write_tokens,
-                            "prompt_tokens_details": {"cached_tokens": 0},
+                            "prompt_tokens_details": {"cached_tokens": reported_cached},
                             "completion_tokens_details": {
                                 "reasoning_tokens": out_tokens if simulate_thinking_exhaustion else 0
                             },
@@ -561,6 +581,11 @@ class FakeRelayServer:
                             }
                         ]
                     )
+                    reported_cached = (
+                        min(cache_read_tokens, input_tokens)
+                        if outer.mode == "openai_auto_cache_read"
+                        else 0
+                    )
                     resp_payload = {
                         "id": f"resp_01clean{seq_num:06d}",
                         "object": "response",
@@ -572,7 +597,7 @@ class FakeRelayServer:
                             "output_tokens": out_tokens,
                             "total_tokens": input_tokens + out_tokens,
                             "cache_creation_input_tokens": cache_write_tokens,
-                            "input_tokens_details": {"cached_tokens": 0},
+                            "input_tokens_details": {"cached_tokens": reported_cached},
                             "output_tokens_details": {
                                 "reasoning_tokens": out_tokens if simulate_thinking_exhaustion else 0
                             },

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "steadygateway-relay-check"
-version = "0.1.0"
+version = "0.1.1"
 description = "Open-source protocol-level diagnostic CLI for LLM API relays by SteadyGateway (zero external dependencies, zero default upload)."
 readme = "README.md"
 requires-python = ">=3.8"

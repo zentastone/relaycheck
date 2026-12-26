@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import __version__
 from .budget import BudgetTracker, estimate_text_tokens
 from .redact import SecretRedactor
 
@@ -84,6 +85,7 @@ class NormalizedResponse:
     latency_ms: float
     stop_reason: str = ""
     has_thinking: bool = False
+    uncached_input_tokens: int = 0
 
 
 class RelayTransport:
@@ -193,7 +195,7 @@ class RelayTransport:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "steadygateway-relay-check/0.1.0",
+            "User-Agent": f"steadygateway-relay-check/{__version__}",
         }
         if self.protocol == "anthropic":
             headers["x-api-key"] = self._api_key
@@ -292,10 +294,18 @@ class RelayTransport:
             )
 
         extracted = _extract_protocol_fields(self.protocol, safe_body)
+        # Anthropic reports input_tokens excluding cache write/read tokens; pass the
+        # uncached portion to BudgetTracker alongside cache_write/cache_read so cached
+        # tokens are billed once at their respective cache rates rather than twice.
+        budget_input_tokens = (
+            extracted["uncached_input_tokens"]
+            if self.protocol == "anthropic"
+            else extracted["input_tokens"]
+        )
         cost_usd = self.budget.record_post_request(
             probe_id=probe_id,
             estimated_input_tokens=est_input,
-            reported_input_tokens=extracted["input_tokens"],
+            reported_input_tokens=budget_input_tokens,
             reported_output_tokens=extracted["output_tokens"],
             cache_write_tokens=extracted["cache_creation_input_tokens"],
             cache_read_tokens=extracted["cache_read_input_tokens"],
@@ -318,6 +328,7 @@ class RelayTransport:
             latency_ms=latency_ms,
             stop_reason=extracted["stop_reason"],
             has_thinking=extracted["has_thinking"],
+            uncached_input_tokens=extracted["uncached_input_tokens"],
         )
 
 
@@ -325,10 +336,13 @@ def _int_field(mapping: Any, key: str) -> int:
     if not isinstance(mapping, dict):
         return 0
     val = mapping.get(key, 0)
+    if isinstance(val, bool):
+        return 0
     try:
-        return int(val or 0)
+        parsed = int(val or 0)
     except (TypeError, ValueError):
         return 0
+    return parsed if parsed > 0 else 0
 
 
 def _extract_protocol_fields(protocol: str, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -339,6 +353,7 @@ def _extract_protocol_fields(protocol: str, body: Dict[str, Any]) -> Dict[str, A
     encrypted_reasoning: Optional[str] = None
     stop_reason = ""
     has_thinking = False
+    uncached_input_tokens = 0
     input_tokens = 0
     output_tokens = 0
     cache_write = 0
@@ -362,10 +377,13 @@ def _extract_protocol_fields(protocol: str, body: Dict[str, Any]) -> Dict[str, A
                     sig = block.get("signature")
                     if isinstance(sig, str) and sig:
                         thinking_sig = sig
-        input_tokens = _int_field(usage, "input_tokens")
+        uncached_input_tokens = _int_field(usage, "input_tokens")
         output_tokens = _int_field(usage, "output_tokens")
         cache_write = _int_field(usage, "cache_creation_input_tokens")
         cache_read = _int_field(usage, "cache_read_input_tokens")
+        # Anthropic Messages API reports input_tokens AFTER the last cache breakpoint
+        # only; total processed input is uncached + cache_creation + cache_read.
+        input_tokens = uncached_input_tokens + cache_write + cache_read
         reasoning_tokens = max(
             _int_field(usage, "thinking_tokens"),
             _int_field(usage, "reasoning_tokens"),
@@ -388,12 +406,14 @@ def _extract_protocol_fields(protocol: str, body: Dict[str, Any]) -> Dict[str, A
                     has_thinking = True
                 elif isinstance(r_val, list) and r_val:
                     has_thinking = True
+        # OpenAI prompt_tokens already includes cached_tokens; do not add cache_read again.
         input_tokens = _int_field(usage, "prompt_tokens")
         output_tokens = _int_field(usage, "completion_tokens")
         cache_write = _int_field(usage, "cache_creation_input_tokens")
         p_details = usage.get("prompt_tokens_details")
         c_details = usage.get("completion_tokens_details")
         cache_read = _int_field(p_details, "cached_tokens")
+        uncached_input_tokens = max(0, input_tokens - cache_read)
         reasoning_tokens = _int_field(c_details, "reasoning_tokens")
         if reasoning_tokens > 0:
             has_thinking = True
@@ -425,12 +445,14 @@ def _extract_protocol_fields(protocol: str, body: Dict[str, Any]) -> Dict[str, A
                                 text_parts.append(part["text"])
         if not text_parts and isinstance(body.get("output_text"), str):
             text_parts.append(body["output_text"])
+        # OpenAI Responses input_tokens already includes cached_tokens; do not add cache_read again.
         input_tokens = _int_field(usage, "input_tokens")
         output_tokens = _int_field(usage, "output_tokens")
         cache_write = _int_field(usage, "cache_creation_input_tokens")
         in_details = usage.get("input_tokens_details")
         out_details = usage.get("output_tokens_details")
         cache_read = _int_field(in_details, "cached_tokens")
+        uncached_input_tokens = max(0, input_tokens - cache_read)
         reasoning_tokens = _int_field(out_details, "reasoning_tokens")
         if reasoning_tokens > 0:
             has_thinking = True
@@ -442,6 +464,7 @@ def _extract_protocol_fields(protocol: str, body: Dict[str, Any]) -> Dict[str, A
         "has_thinking": has_thinking,
         "thinking_signature": thinking_sig,
         "encrypted_reasoning": encrypted_reasoning,
+        "uncached_input_tokens": uncached_input_tokens,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cache_creation_input_tokens": cache_write,

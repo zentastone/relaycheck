@@ -49,7 +49,9 @@ from .verdict import (
 # Tool reference baseline for minimal input_tokens (~14-16 tokens for a 6-word prompt on Anthropic Messages;
 # not an Anthropic-published constant).
 CLAUDE_PUBLIC_MIN_REF_TOKENS = 15
-_NON_GPT_DELTA_UPPER_TOLERANCE = 50
+# Shared excess tolerance (>50 tokens) for D1 prompt inflation / differential
+# bounds and Anthropic D7 unrequested cache-read alerting (probes are ~15 tokens).
+INPUT_EXCESS_TOLERANCE = 50
 
 # Fixed tool-defined informational reference distribution over 8 integer choices + OOV bucket for D4
 # (conceptually inspired by MIT-licensed ModelTrace single-token behavioral choice observations;
@@ -389,17 +391,21 @@ def probe_d1_injection_accounting(transport: RelayTransport) -> ProbeFinding:
                 "delta_excess_tokens": delta_excess_tokens,
             }
             count_label = tokenizer_name if is_exact_tokenizer else "heuristic_estimate"
-            if excess_tokens > 50 or full_excess_tokens > 50 or delta_excess_tokens > 50:
-                if excess_tokens > 50:
+            if (
+                excess_tokens > INPUT_EXCESS_TOLERANCE
+                or full_excess_tokens > INPUT_EXCESS_TOLERANCE
+                or delta_excess_tokens > INPUT_EXCESS_TOLERANCE
+            ):
+                if excess_tokens > INPUT_EXCESS_TOLERANCE:
                     detail = (
                         f"GPT minimal prompt_tokens={r_min.input_tokens} exceeds local {count_label} "
-                        f"({local_min}) by +{excess_tokens} (>50 threshold)"
+                        f"({local_min}) by +{excess_tokens} (>{INPUT_EXCESS_TOLERANCE} threshold)"
                     )
                 else:
                     detail = (
                         f"GPT delta prompt_tokens={r_delta.input_tokens} (delta={delta_tokens:+d}) "
                         f"exceeds local {count_label} ({local_full}, expected_delta={expected_delta}) "
-                        f"by full={full_excess_tokens:+d} / delta={delta_excess_tokens:+d} (>50 threshold)"
+                        f"by full={full_excess_tokens:+d} / delta={delta_excess_tokens:+d} (>{INPUT_EXCESS_TOLERANCE} threshold)"
                     )
                 return ProbeFinding(
                     probe_id="D1",
@@ -454,14 +460,14 @@ def probe_d1_injection_accounting(transport: RelayTransport) -> ProbeFinding:
             "delta_reported_tokens": delta_tokens,
             "reference_delta_tokens": expected_delta_ref,
             "delta_excess_over_reference": delta_excess_ref,
-            "delta_upper_tolerance": _NON_GPT_DELTA_UPPER_TOLERANCE,
+            "delta_upper_tolerance": INPUT_EXCESS_TOLERANCE,
             "max_allowed_severity": ProbeStatus.SUSPICIOUS,
         }
         if (
             r_min.input_tokens <= 0
             or r_delta.input_tokens <= 0
             or delta_tokens <= 5
-            or delta_excess_ref > _NON_GPT_DELTA_UPPER_TOLERANCE
+            or delta_excess_ref > INPUT_EXCESS_TOLERANCE
         ):
             return ProbeFinding(
                 probe_id="D1",
@@ -500,18 +506,24 @@ def probe_d1_injection_accounting(transport: RelayTransport) -> ProbeFinding:
             "model_family_matched": False,
             "absolute_offset_check_enabled": False,
             "minimal_reported_input_tokens": r_min.input_tokens,
+            "minimal_uncached_input_tokens": r_min.uncached_input_tokens,
+            "minimal_cache_creation_input_tokens": r_min.cache_creation_input_tokens,
+            "minimal_cache_read_input_tokens": r_min.cache_read_input_tokens,
             "delta_reported_input_tokens": r_delta.input_tokens,
+            "delta_uncached_input_tokens": r_delta.uncached_input_tokens,
+            "delta_cache_creation_input_tokens": r_delta.cache_creation_input_tokens,
+            "delta_cache_read_input_tokens": r_delta.cache_read_input_tokens,
             "delta_reported_tokens": delta_tokens,
             "reference_delta_tokens": expected_delta_ref,
             "delta_excess_over_reference": delta_excess_ref,
-            "delta_upper_tolerance": _NON_GPT_DELTA_UPPER_TOLERANCE,
+            "delta_upper_tolerance": INPUT_EXCESS_TOLERANCE,
             "max_allowed_severity": ProbeStatus.SUSPICIOUS,
         }
         if (
             r_min.input_tokens <= 0
             or r_delta.input_tokens <= 0
             or delta_tokens <= 5
-            or delta_excess_ref > _NON_GPT_DELTA_UPPER_TOLERANCE
+            or delta_excess_ref > INPUT_EXCESS_TOLERANCE
         ):
             return ProbeFinding(
                 probe_id="D1",
@@ -547,19 +559,25 @@ def probe_d1_injection_accounting(transport: RelayTransport) -> ProbeFinding:
         "absolute_offset_check_enabled": True,
         "public_reference_minimal_tokens": public_ref_min,
         "minimal_reported_input_tokens": r_min.input_tokens,
+        "minimal_uncached_input_tokens": r_min.uncached_input_tokens,
+        "minimal_cache_creation_input_tokens": r_min.cache_creation_input_tokens,
+        "minimal_cache_read_input_tokens": r_min.cache_read_input_tokens,
         "delta_reported_input_tokens": r_delta.input_tokens,
+        "delta_uncached_input_tokens": r_delta.uncached_input_tokens,
+        "delta_cache_creation_input_tokens": r_delta.cache_creation_input_tokens,
+        "delta_cache_read_input_tokens": r_delta.cache_read_input_tokens,
         "excess_over_public_reference": excess_over_ref,
         "full_excess_over_public_reference": full_excess_over_ref,
         "delta_reported_tokens": delta_tokens,
         "reference_delta_tokens": expected_delta_ref,
         "delta_excess_over_reference": delta_excess_ref,
-        "delta_upper_tolerance": _NON_GPT_DELTA_UPPER_TOLERANCE,
+        "delta_upper_tolerance": INPUT_EXCESS_TOLERANCE,
         "max_allowed_severity": ProbeStatus.SUSPICIOUS,
     }
     if (
-        excess_over_ref > 50
-        or full_excess_over_ref > 50
-        or delta_excess_ref > _NON_GPT_DELTA_UPPER_TOLERANCE
+        excess_over_ref > INPUT_EXCESS_TOLERANCE
+        or full_excess_over_ref > INPUT_EXCESS_TOLERANCE
+        or delta_excess_ref > INPUT_EXCESS_TOLERANCE
         or r_min.input_tokens <= 0
         or r_delta.input_tokens <= 0
         or delta_tokens <= 5
@@ -1241,9 +1259,10 @@ def probe_d6_long_context_truncation(
 
 
 def probe_d7_cache_accounting(transport: RelayTransport, *, full_check: bool) -> ProbeFinding:
-    """D7: Self-proving E-item unrequested cache-creation billing audit."""
+    """D7: Self-proving E-item unrequested cache-creation and Anthropic cache-read billing audit."""
     consecutive_forced_writes = 0
     write_tokens_observed: List[int] = []
+    read_tokens_observed: List[int] = []
 
     for idx in (1, 2):
         resp = transport.send_probe(
@@ -1252,6 +1271,7 @@ def probe_d7_cache_accounting(transport: RelayTransport, *, full_check: bool) ->
             max_tokens=16,
         )
         write_tokens_observed.append(resp.cache_creation_input_tokens)
+        read_tokens_observed.append(resp.cache_read_input_tokens)
         if resp.cache_creation_input_tokens > 0:
             consecutive_forced_writes += 1
         else:
@@ -1271,15 +1291,80 @@ def probe_d7_cache_accounting(transport: RelayTransport, *, full_check: bool) ->
             )
             repeat_cache_reads.append(r_rep.cache_read_input_tokens)
 
-    evidence = {
+    evidence: Dict[str, Any] = {
         "baseline_type": "self_proving_no_cache_control",
         "e_item_requests": 2,
         "e_item_cache_creation_tokens": write_tokens_observed,
+        "e_item_cache_read_tokens": read_tokens_observed,
         "consecutive_unrequested_cache_writes": consecutive_forced_writes,
         "repeat_cache_read_tokens": repeat_cache_reads,
         "mode_scope": "full_d7" if full_check else "e_item_only",
     }
 
+    if transport.protocol == "anthropic":
+        # Anthropic prompt caching requires cache_control and a minimum cacheable
+        # prompt length (>=512 tokens). Some non-Claude Anthropic-compatible
+        # endpoints may still auto-cache the ~15-token probe itself, so only cache
+        # reads exceeding INPUT_EXCESS_TOLERANCE (>50) prove hidden cached prefix
+        # injection; reads at or below the threshold are recorded in evidence
+        # without alerting. Cache write rules remain > 0.
+        evidence["e_item_cache_read_threshold"] = INPUT_EXCESS_TOLERANCE
+        write_hits = [w > 0 for w in write_tokens_observed]
+        read_hits = [r > INPUT_EXCESS_TOLERANCE for r in read_tokens_observed]
+        hits = [w or r for w, r in zip(write_hits, read_hits)]
+        any_write = any(write_hits)
+
+        if all(hits):
+            if any_write:
+                summary = (
+                    "E-item requests sent without cache_control returned unrequested cache usage "
+                    f"(cache_creation_input_tokens={write_tokens_observed}, "
+                    f"cache_read_input_tokens={read_tokens_observed}) on both calls."
+                )
+            else:
+                summary = (
+                    "E-item requests sent without cache_control returned "
+                    f"cache_read_input_tokens={read_tokens_observed} (>{INPUT_EXCESS_TOLERANCE} threshold) "
+                    "on both calls, indicating hidden cached prefix injection."
+                )
+            return ProbeFinding(
+                probe_id="D7",
+                name="Cache Behavior & Unrequested Write/Read Billing (E-Item)",
+                status=ProbeStatus.CONFIRMED_ANOMALY,
+                summary=summary,
+                evidence=evidence,
+            )
+
+        if any(hits):
+            if any_write:
+                summary = (
+                    "Single unrequested cache creation observed "
+                    f"(cache_creation_input_tokens={write_tokens_observed}, "
+                    f"cache_read_input_tokens={read_tokens_observed}); re-run check."
+                )
+            else:
+                summary = (
+                    f"Single unrequested cache read above {INPUT_EXCESS_TOLERANCE}-token threshold observed "
+                    f"(cache_read_input_tokens={read_tokens_observed}); re-run check."
+                )
+            return ProbeFinding(
+                probe_id="D7",
+                name="Cache Behavior & Unrequested Write/Read Billing (E-Item)",
+                status=ProbeStatus.SUSPICIOUS,
+                summary=summary,
+                evidence=evidence,
+            )
+
+        return ProbeFinding(
+            probe_id="D7",
+            name="Cache Behavior & Unrequested Write/Read Billing (E-Item)",
+            status=ProbeStatus.NO_ANOMALY_OBSERVED,
+            summary="No unrequested cache write or >50-token cache read billing observed in E-item control.",
+            evidence=evidence,
+        )
+
+    # OpenAI protocols perform automatic prompt caching without cache_control, so
+    # E-item cache reads are recorded for observability only and never flagged.
     if consecutive_forced_writes >= 2:
         return ProbeFinding(
             probe_id="D7",
